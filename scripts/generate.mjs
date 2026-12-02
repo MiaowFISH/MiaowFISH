@@ -26,7 +26,7 @@ async function main() {
     fetchContributionStats(config.login),
     fetchMaintainedStars(config.login, config.orgs),
     fetchLanguageStats(config.login),
-    fetchRecentCommits(config.login, 6),
+    fetchRecentCommits(config.login, 6, config.orgs.map((org) => org.login)),
     fetchFeaturedRepos(featured)
   ]);
 

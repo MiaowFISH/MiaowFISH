@@ -1,7 +1,8 @@
 const API = "https://api.github.com";
 
 const COMMIT_EVENT_TYPES = new Set(["PushEvent", "PullRequestEvent", "CreateEvent"]);
-const MAX_COMMIT_REPOS = 5;
+const MAX_COMMIT_REPOS = 20;
+const MAX_COMMITS_PER_REPO = 2;
 const LANGUAGE_FALLBACK_COLORS = [
   "#3178c6", "#3572A5", "#f1e05a", "#b07219", "#41b883",
   "#e34c26", "#563d7c", "#89e051", "#00ADD8", "#701516"
@@ -172,31 +173,42 @@ export async function fetchLanguageStats(login) {
     }));
 }
 
-async function fetchCandidateRepos(login) {
+async function fetchCandidateRepos(login, orgs = []) {
   const encoded = encodeURIComponent(login);
-  const [events, repos] = await Promise.all([
+  const [events, owned, ...orgRepos] = await Promise.all([
     request(`/users/${encoded}/events/public?per_page=100`),
-    request(`/users/${encoded}/repos?sort=pushed&per_page=${MAX_COMMIT_REPOS}`)
+    request(`/users/${encoded}/repos?sort=pushed&per_page=${MAX_COMMIT_REPOS}`),
+    ...orgs.map((org) =>
+      request(`/orgs/${encodeURIComponent(org)}/repos?type=public&sort=pushed&per_page=${MAX_COMMIT_REPOS}`)
+    )
   ]);
 
-  const seen = new Set();
-  const candidates = [];
-  const add = (fullName) => {
-    if (!fullName || seen.has(fullName.toLowerCase())) return;
-    seen.add(fullName.toLowerCase());
-    candidates.push(fullName);
+  const candidates = new Map();
+  const add = (fullName, updatedAt) => {
+    if (!fullName) return;
+    const key = fullName.toLowerCase();
+    const current = candidates.get(key);
+    if (!current || new Date(updatedAt ?? 0) > new Date(current.updatedAt ?? 0)) {
+      candidates.set(key, { fullName, updatedAt });
+    }
   };
 
-  for (const event of events) {
-    if (COMMIT_EVENT_TYPES.has(event.type)) add(event.repo?.name);
+  for (const repo of owned) add(repo.full_name, repo.pushed_at);
+  for (const repos of orgRepos) {
+    for (const repo of repos) add(repo.full_name, repo.pushed_at);
   }
-  for (const repo of repos) add(repo.full_name);
+  for (const event of events) {
+    if (COMMIT_EVENT_TYPES.has(event.type)) add(event.repo?.name, event.created_at);
+  }
 
-  return candidates.slice(0, MAX_COMMIT_REPOS);
+  return [...candidates.values()]
+    .sort((a, b) => new Date(b.updatedAt ?? 0) - new Date(a.updatedAt ?? 0))
+    .slice(0, MAX_COMMIT_REPOS)
+    .map((candidate) => candidate.fullName);
 }
 
-export async function fetchRecentCommits(login, limit = 6) {
-  const repos = await fetchCandidateRepos(login);
+export async function fetchRecentCommits(login, limit = 6, orgs = []) {
+  const repos = await fetchCandidateRepos(login, orgs);
   const author = encodeURIComponent(login);
   const results = await Promise.all(
     repos.map((repo) => request(`/repos/${repo}/commits?author=${author}&per_page=${limit}`))
@@ -223,7 +235,28 @@ export async function fetchRecentCommits(login, limit = 6) {
   });
 
   commits.sort((a, b) => new Date(b.date ?? 0) - new Date(a.date ?? 0));
-  return commits.slice(0, limit);
+
+  const counts = new Map();
+  const picked = [];
+  const overflow = [];
+  for (const commit of commits) {
+    if (picked.length >= limit) break;
+    const count = counts.get(commit.repo) ?? 0;
+    if (count < MAX_COMMITS_PER_REPO) {
+      counts.set(commit.repo, count + 1);
+      picked.push(commit);
+    } else {
+      overflow.push(commit);
+    }
+  }
+
+  for (const commit of overflow) {
+    if (picked.length >= limit) break;
+    picked.push(commit);
+  }
+
+  picked.sort((a, b) => new Date(b.date ?? 0) - new Date(a.date ?? 0));
+  return picked;
 }
 
 export async function fetchMaintainedStars(login, orgs) {
